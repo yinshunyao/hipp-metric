@@ -12,6 +12,7 @@ CODE_NOT_FOUND = 40401
 CODE_BAD_PROJECT = 47001
 CODE_BAD_OBJECTS = 47002
 CODE_BAD_REVIEW = 47003
+CODE_BAD_METRICS = 47004
 
 
 def error_response(code: int, message: str, status: int = 400) -> JSONResponse:

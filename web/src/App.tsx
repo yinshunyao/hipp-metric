@@ -10,6 +10,9 @@ import SamplesPage from './pages/SamplesPage'
 import ProjectHelpPage from './pages/ProjectHelpPage'
 import DetailReviewPage from './pages/DetailReviewPage'
 import QuickReviewPage from './pages/QuickReviewPage'
+import MetricsPage from './pages/MetricsPage'
+import SharedProjectPage from './pages/SharedProjectPage'
+import SharedSamplePage from './pages/SharedSamplePage'
 
 const basenames = (() => {
   const raw = (import.meta.env.BASE_URL || '/').replace(/\/$/, '')
@@ -63,6 +66,9 @@ export default function App() {
             )
           }
         />
+        {/* 只读分享：免登录 */}
+        <Route path="/s/:token" element={<SharedProjectPage />} />
+        <Route path="/s/:token/samples/:sampleId" element={<SharedSamplePage />} />
         <Route
           element={
             authed ? (
@@ -86,6 +92,7 @@ export default function App() {
             path="/projects/:projectId/quick-review"
             element={<QuickReviewPage />}
           />
+          <Route path="/projects/:projectId/metrics" element={<MetricsPage />} />
         </Route>
         <Route path="*" element={<Navigate to={authed ? '/' : '/login'} replace />} />
       </Routes>

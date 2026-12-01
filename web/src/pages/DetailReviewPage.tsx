@@ -1,20 +1,30 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Button,
   Input,
   InputNumber,
+  Popconfirm,
   Select,
   Space,
+  Tag,
   Typography,
   message,
 } from 'antd'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { api } from '../api/client'
-import ImageBoxes from '../components/ImageBoxes'
+import ImageBoxes, { ZOOM_STEP, clampZoom } from '../components/ImageBoxes'
+import ViewPrefsButton from '../components/ViewPrefsButton'
+import { useZoomShortcuts } from '../hooks/useZoomShortcuts'
+import { BOX_WEIGHT_PX, imageFilter, useViewPrefs } from '../hooks/useViewPrefs'
+import { matchListFilters, readListFilters, withListFilters } from '../listFilters'
+import { sampleFileLabel } from '../sampleDisplay'
+import { verdictForFinal } from '../reviewVerdict'
 import {
   Project,
+  REVIEW_STATUS_COLOR,
   REVIEW_STATUS_LABEL,
   ReviewStatus,
+  SOURCE_LABEL,
   Sample,
   SampleObject,
   VERDICT_LABEL,
@@ -35,23 +45,33 @@ function isTypingTarget(el: EventTarget | null) {
 
 export default function DetailReviewPage() {
   const { projectId = '', sampleId = '' } = useParams()
+  const navigate = useNavigate()
+  /** 列表查询条件随链接带入：上一张/下一张只在本列表范围内走 */
+  const [params] = useSearchParams()
+  const filters = readListFilters(params)
   const [project, setProject] = useState<Project | null>(null)
   const [sample, setSample] = useState<Sample | null>(null)
+  const [samples, setSamples] = useState<Sample[]>([])
   const [objects, setObjects] = useState<SampleObject[]>([])
   const [activeId, setActiveId] = useState<string | null>(null)
   const [status, setStatus] = useState<ReviewStatus>('corrected')
   const [saving, setSaving] = useState(false)
   const [showBoxes, setShowBoxes] = useState(true)
   const [showLabels, setShowLabels] = useState(true)
+  const [showPreAnnos, setShowPreAnnos] = useState(true)
+  const [zoom, setZoom] = useState(1)
+  const { prefs, patch, reset } = useViewPrefs()
 
   async function load() {
     try {
-      const [p, s] = await Promise.all([
+      const [p, s, list] = await Promise.all([
         api<Project>(`/projects/${projectId}`),
         api<Sample>(`/samples/${sampleId}`),
+        api<{ items: Sample[] }>(`/projects/${projectId}/samples`),
       ])
       setProject(p)
       setSample(s)
+      setSamples(list.items || [])
       setObjects(s.objects || [])
       setStatus((s.review_status as ReviewStatus) || 'pending')
       setActiveId(s.objects?.[0]?.id || null)
@@ -89,8 +109,9 @@ export default function DetailReviewPage() {
       review_x2: 120,
       review_y2: 120,
       pred_name: '',
-      review_name: project?.labels?.[0] || 'new',
+      review_name: labels[0] || 'new',
       cls_topk_raw: [],
+      source: 'manual',
       verdict: 'corrected',
     }
     setObjects((prev) => [...prev, obj])
@@ -111,6 +132,39 @@ export default function DetailReviewPage() {
   function removeActive() {
     if (!activeId) return
     removeObject(activeId)
+  }
+
+  // 复制选中框为新框：类名与坐标与来源完全一致，标记为人工新增
+  function duplicateActive() {
+    if (!active) {
+      message.info('请先选中一个框再复制')
+      return
+    }
+    const x1 = Number(active.review_x1 ?? active.x1 ?? 0)
+    const y1 = Number(active.review_y1 ?? active.y1 ?? 0)
+    const x2 = Number(active.review_x2 ?? active.x2 ?? 0)
+    const y2 = Number(active.review_y2 ?? active.y2 ?? 0)
+    const id = newId()
+    const obj: SampleObject = {
+      id,
+      x1,
+      y1,
+      x2,
+      y2,
+      review_x1: x1,
+      review_y1: y1,
+      review_x2: x2,
+      review_y2: y2,
+      pred_name: '',
+      review_name:
+        active.review_name || active.pred_name || labels[0] || '',
+      cls_topk_raw: [],
+      source: 'box_copy',
+      verdict: 'corrected',
+    }
+    setObjects((prev) => [...prev, obj])
+    setActiveId(id)
+    message.success('已复制为新框（类名与位置完全一致），保存后生效')
   }
 
   async function save() {
@@ -135,10 +189,11 @@ export default function DetailReviewPage() {
             det_conf: o.det_conf,
             cls_conf: o.cls_conf,
             cls_topk_raw: o.cls_topk_raw,
+            source: o.source || '',
             verdict:
-              o.review_name && o.pred_name && o.review_name !== o.pred_name
-                ? 'corrected'
-                : o.verdict || 'pass',
+              status === 'pending'
+                ? o.verdict || 'pending'
+                : verdictForFinal(o),
           })),
         }),
       })
@@ -152,10 +207,70 @@ export default function DetailReviewPage() {
     }
   }
 
-  const labelOptions = (project?.labels || []).map((l) => ({ value: l, label: l }))
+  // 复原：丢弃人工审核痕迹，回到推送时的推理结果与预标注
+  async function resetReview() {
+    if (!sample) return
+    setSaving(true)
+    try {
+      const saved = await api<
+        Sample & { reset_from_snapshot?: boolean; snapshot_missing?: number }
+      >(`/samples/${sample.id}/reset`, { method: 'POST' })
+      setSample(saved)
+      setObjects(saved.objects || [])
+      setActiveId(null)
+      const missing = saved.snapshot_missing || 0
+      if (missing > 0) {
+        message.warning(
+          `已复原，但历史快照缺少 ${missing} 个框，无法还原被删的框；建议重新推送该图`,
+        )
+      } else if (saved.reset_from_snapshot === false) {
+        message.success('已重置：历史样本无快照，已按当前推理结果回退')
+      } else {
+        message.success('已重置为推送初始状态')
+      }
+    } catch (e) {
+      message.error((e as Error).message)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  /** 下拉类目：项目 labels 自动并集数据中出现的类，避免缺类 */
+  const labels = project?.labels_all?.length
+    ? project.labels_all
+    : project?.labels || []
+  const labelOptions = labels.map((l) => ({ value: l, label: l }))
+  const fileLabel = sampleFileLabel(sample)
+
+  /** 上一张/下一张：按列表查询条件过滤后的顺序循环（不自动保存） */
+  const goSample = useCallback(
+    (delta: number) => {
+      const list = samples.filter((s) => matchListFilters(s, filters))
+      const n = list.length
+      if (!n) return
+      let start = list.findIndex((s) => s.id === sampleId)
+      if (start < 0) start = 0
+      for (let k = 1; k <= n; k += 1) {
+        const cand = list[(((start + delta * k) % n) + n) % n]
+        if (cand.id !== sampleId) {
+          navigate(
+            withListFilters(`/projects/${projectId}/samples/${cand.id}`, filters),
+          )
+          return
+        }
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [samples, sampleId, navigate, projectId, params],
+  )
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && (e.key === 'd' || e.key === 'D')) {
+        e.preventDefault()
+        duplicateActive()
+        return
+      }
       if (isTypingTarget(e.target)) return
       const k = e.key.toLowerCase()
       if (k === 'h') {
@@ -166,22 +281,59 @@ export default function DetailReviewPage() {
       if (k === 'l') {
         e.preventDefault()
         setShowLabels((v) => !v)
+        return
+      }
+      if (k === 'a' || e.key === 'ArrowLeft') {
+        e.preventDefault()
+        goSample(-1)
+        return
+      }
+      if (k === 'd' || e.key === 'ArrowRight') {
+        e.preventDefault()
+        goSample(1)
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [])
+  }, [active, project, goSample])
+
+  // 缩放快捷键：+ / = 放大，- 缩小，0 复位
+  useZoomShortcuts(zoom, setZoom)
 
   return (
-    <div>
+    <div className="page-fill">
       <Space style={{ marginBottom: 12 }} wrap>
-        <Link to={`/projects/${projectId}`}>← 样本</Link>
+        <Link to={withListFilters(`/projects/${projectId}`, filters)}>
+          ← 样本
+        </Link>
         <Typography.Text>
-          详细审核 · {sampleId.slice(0, 8)}…
+          详细审核
+          {fileLabel ? (
+            <>
+              {' · '}
+              <Typography.Text
+                strong
+                style={{ maxWidth: 420 }}
+                ellipsis={{ tooltip: fileLabel }}
+              >
+                {fileLabel}
+              </Typography.Text>
+            </>
+          ) : null}
         </Typography.Text>
-        <Link to={`/projects/${projectId}/quick-review?sample=${sampleId}`}>
+        <Tag color={REVIEW_STATUS_COLOR[status]}>
+          本图状态：{REVIEW_STATUS_LABEL[status] || status}
+        </Tag>
+        <Link
+          to={withListFilters(
+            `/projects/${projectId}/quick-review?sample=${sampleId}`,
+            filters,
+          )}
+        >
           快速审核
         </Link>
+        <Button onClick={() => goSample(-1)}>上一张 (A)</Button>
+        <Button onClick={() => goSample(1)}>下一张 (D)</Button>
         <Select
           style={{ width: 120 }}
           value={status}
@@ -197,9 +349,42 @@ export default function DetailReviewPage() {
         <Button type={showLabels ? 'default' : 'primary'} onClick={() => setShowLabels((v) => !v)}>
           {showLabels ? '隐藏标签 (L)' : '显示标签 (L)'}
         </Button>
+        <Button
+          type={showPreAnnos ? 'default' : 'primary'}
+          onClick={() => setShowPreAnnos((v) => !v)}
+        >
+          {showPreAnnos ? '隐藏预标注' : '显示预标注'}
+        </Button>
+        <Button
+          type={prefs.showConf ? 'primary' : 'default'}
+          onClick={() => patch({ showConf: !prefs.showConf })}
+          title="显示/隐藏每个框的检测与分类置信度（对照阈值）"
+        >
+          {prefs.showConf ? '隐藏阈值' : '显示阈值'}
+        </Button>
+        <Button.Group size="small">
+          <Button onClick={() => setZoom((z) => clampZoom(z / ZOOM_STEP))}>-</Button>
+          <Button onClick={() => setZoom(1)} style={{ minWidth: 64 }}>
+            {Math.round(zoom * 100)}%
+          </Button>
+          <Button onClick={() => setZoom((z) => clampZoom(z * ZOOM_STEP))}>+</Button>
+        </Button.Group>
+        <ViewPrefsButton prefs={prefs} onChange={patch} onReset={reset} />
         <Button type="primary" loading={saving} onClick={save}>
           保存
         </Button>
+        <Popconfirm
+          title="重置为初始状态？"
+          description="将丢弃本样本全部人工修改（改类、移动、删框、新增），恢复推送时的推理结果与预标注。"
+          okText="重置"
+          okButtonProps={{ danger: true }}
+          cancelText="取消"
+          onConfirm={() => void resetReview()}
+        >
+          <Button danger loading={saving}>
+            重置复原
+          </Button>
+        </Popconfirm>
       </Space>
 
       <div className="review-layout">
@@ -209,11 +394,18 @@ export default function DetailReviewPage() {
               <ImageBoxes
                 image={sample.image}
                 objects={objects}
+                preAnnos={sample.pre_annos || []}
                 activeId={activeId}
                 onSelect={setActiveId}
                 editable
                 showBoxes={showBoxes}
                 showLabels={showLabels}
+                showPreAnnos={showPreAnnos}
+                showConf={prefs.showConf}
+                zoom={zoom}
+                onZoomChange={setZoom}
+                boxWidth={BOX_WEIGHT_PX[prefs.boxWeight]}
+                imageFilter={imageFilter(prefs)}
                 onDeleteBox={removeObject}
                 onBoxChange={(id, next) => {
                   setObjects((prev) =>
@@ -238,6 +430,9 @@ export default function DetailReviewPage() {
           <div className="panel-body">
             <Space style={{ marginBottom: 12 }}>
               <Button onClick={addBox}>新增框</Button>
+              <Button disabled={!activeId} onClick={duplicateActive}>
+                复制框 (⌘D)
+              </Button>
               <Button danger disabled={!activeId} onClick={removeActive}>
                 删除框
               </Button>
@@ -248,8 +443,13 @@ export default function DetailReviewPage() {
               <>
                 <Typography.Paragraph type="secondary" style={{ marginBottom: 8 }}>
                   预测类：{active.pred_name || '—'}
-                  {active.det_conf != null ? ` · det ${active.det_conf}` : ''}
-                  {active.cls_conf != null ? ` · cls ${active.cls_conf}` : ''}
+                  {prefs.showConf && active.det_conf != null
+                    ? ` · det ${active.det_conf}`
+                    : ''}
+                  {prefs.showConf && active.cls_conf != null
+                    ? ` · cls ${active.cls_conf}`
+                    : ''}
+                  {` · 来源：${SOURCE_LABEL[active.source || 'unknown'] || '未记录'}`}
                 </Typography.Paragraph>
                 <Typography.Text>审核类名</Typography.Text>
                 <Select

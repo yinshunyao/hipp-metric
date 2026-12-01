@@ -41,12 +41,15 @@ export default function LoginPage({ onLoggedIn }: { onLoggedIn: () => void }) {
     }
   }
 
-  async function onPwd(values: { phone: string; password: string }) {
+  async function onPwd(values: { account: string; password: string }) {
     setLoading(true)
     try {
       const data = await api<{ token: string; manager_token?: string }>('/auth/login', {
         method: 'POST',
-        body: JSON.stringify(values),
+        body: JSON.stringify({
+          account: values.account,
+          password: values.password,
+        }),
       })
       setSession(data.token, data.manager_token)
       onLoggedIn()
@@ -94,11 +97,15 @@ export default function LoginPage({ onLoggedIn }: { onLoggedIn: () => void }) {
               label: '密码',
               children: (
                 <Form form={pwdForm} layout="vertical" onFinish={onPwd}>
-                  <Form.Item name="phone" label="手机号" rules={[{ required: true }]}>
-                    <Input />
+                  <Form.Item
+                    name="account"
+                    label="账号"
+                    rules={[{ required: true, message: '请填写账号' }]}
+                  >
+                    <Input placeholder="手机号或管理账号" autoComplete="username" />
                   </Form.Item>
                   <Form.Item name="password" label="密码" rules={[{ required: true }]}>
-                    <Input.Password />
+                    <Input.Password autoComplete="current-password" />
                   </Form.Item>
                   <Button type="primary" htmlType="submit" block loading={loading}>
                     登录

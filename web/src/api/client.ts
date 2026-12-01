@@ -84,9 +84,12 @@ export async function ssoExchange(): Promise<boolean> {
 }
 
 export function mediaUrl(path?: string, url?: string): string {
+  // 同源 path 优先（可裁剪/代理）；仅有外链 url 时再回退
+  if (path) {
+    if (path.startsWith('http')) return path
+    if (path.startsWith('/api/')) return `${API_BASE}${path.slice(4)}`
+    return `${API_BASE}${path.startsWith('/') ? path : `/${path}`}`
+  }
   if (url) return url
-  if (!path) return ''
-  if (path.startsWith('http')) return path
-  if (path.startsWith('/api/')) return `${API_BASE}${path.slice(4)}`
-  return `${API_BASE}${path.startsWith('/') ? path : `/${path}`}`
+  return ''
 }

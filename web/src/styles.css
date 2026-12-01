@@ -38,6 +38,18 @@ a { color: var(--accent); }
   gap: 16px;
   height: calc(100vh - 120px);
 }
+/* 顶栏多行时：页面撑满剩余高度，画布区占满余下空间 */
+.page-fill {
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - 88px);
+}
+.page-fill > .quick-layout,
+.page-fill > .review-layout {
+  flex: 1;
+  height: auto;
+  min-height: 0;
+}
 .panel {
   background: var(--panel);
   border: 1px solid var(--line);
@@ -47,22 +59,72 @@ a { color: var(--accent); }
   flex-direction: column;
 }
 .panel-body { flex: 1; overflow: auto; padding: 12px; position: relative; }
-.canvas-wrap { position: relative; width: 100%; height: 100%; overflow: auto; background: #111; }
-.canvas-wrap img.base { display: block; max-width: 100%; height: auto; user-select: none; }
+.canvas-wrap {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: auto;
+  background: #111;
+  display: flex;
+}
+/* margin:auto 双轴居中；内容大于视口时自动靠左上并可滚动到四周 */
+.canvas-wrap img.base { display: block; user-select: none; flex: none; }
+.canvas-wrap > .canvas-inner { margin: auto; flex: none; }
 .box-layer { position: absolute; inset: 0; pointer-events: none; }
 .box-layer.creating { pointer-events: auto; cursor: crosshair; }
 .box {
   position: absolute;
-  border: 2px solid #3dd6c3;
+  /* 粗细由审核页「框线粗细」配置（--box-w：细 1px / 中 1.5px / 粗 2px） */
+  border: var(--box-w, 2px) solid #3dd6c3;
   pointer-events: auto;
   cursor: pointer;
 }
 .box.active { border-color: #ffb020; box-shadow: 0 0 0 1px #ffb020; }
+/* 可编辑框：主体可拖动平移 */
+.box.editable { cursor: move; }
+/* 缩放手柄与删除图标：只在该框悬停时出现，常态不遮挡画面内容 */
+.box-handle {
+  display: none;
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  background: #fff;
+  border: 1px solid #ffb020;
+  border-radius: 2px;
+  pointer-events: auto;
+  z-index: 3;
+}
+.box:hover .box-handle { display: block; }
+.box-handle.nw { left: -6px; top: -6px; cursor: nwse-resize; }
+.box-handle.ne { right: -6px; top: -6px; cursor: nesw-resize; }
+.box-handle.sw { left: -6px; bottom: -6px; cursor: nesw-resize; }
+.box-handle.se { right: -6px; bottom: -6px; cursor: nwse-resize; }
+.box-handle.n { left: 50%; top: -6px; transform: translateX(-50%); cursor: ns-resize; }
+.box-handle.s { left: 50%; bottom: -6px; transform: translateX(-50%); cursor: ns-resize; }
+.box-handle.w { top: 50%; left: -6px; transform: translateY(-50%); cursor: ew-resize; }
+.box-handle.e { top: 50%; right: -6px; transform: translateY(-50%); cursor: ew-resize; }
 .box.draft {
   border-color: #69b1ff;
   border-style: dashed;
   background: rgba(105, 177, 255, 0.15);
   pointer-events: none;
+}
+.box.pre-anno {
+  border-color: #9aa0a6;
+  border-style: dashed;
+  background: transparent;
+  cursor: pointer;
+}
+.box.pre-anno.active {
+  border-color: #4096ff;
+  border-style: solid;
+  background: rgba(64, 150, 255, 0.12);
+  box-shadow: 0 0 0 1px #4096ff;
+}
+.box.pre-anno.active .box-label { background: rgba(23, 92, 165, 0.95); }
+.box.pre-anno .box-label {
+  background: rgba(90, 94, 100, 0.88);
+  color: #eceff1;
 }
 .box-label {
   position: absolute;
@@ -82,6 +144,12 @@ a { color: var(--accent); }
   border-radius: 2px 2px 0 0;
 }
 .box.active .box-label { background: rgba(180, 110, 20, 0.95); }
+/* 框贴近图片上沿时，标签改画在框内侧，避免被裁掉 */
+.box-label.inside {
+  top: 0;
+  transform: none;
+  border-radius: 0 0 2px 0;
+}
 .box-del {
   display: none;
   position: absolute;
@@ -97,11 +165,11 @@ a { color: var(--accent); }
   font-size: 14px;
   line-height: 18px;
   cursor: pointer;
-  z-index: 2;
+  /* 高于缩放手柄（z-index 3）：窄框上删除圆点盖住上角手柄时，× 仍可见可点 */
+  z-index: 4;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
 }
-.box:hover .box-del,
-.box.active .box-del {
+.box:hover .box-del {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -121,6 +189,8 @@ a { color: var(--accent); }
   background: #fff;
 }
 .crop-card.active { outline: 2px solid #ffb020; }
+/* 已删除的框：与普通卡同结构，仅边框固定灰色实线、状态为「删除」 */
+.crop-card.deleted { border: 1px solid #bfbfbf; }
 .crop-thumb {
   height: 120px;
   background: #0f1216;
@@ -130,12 +200,75 @@ a { color: var(--accent); }
   cursor: zoom-in;
   overflow: hidden;
 }
-.crop-thumb canvas { max-width: 100%; max-height: 100%; }
+.crop-thumb-clip {
+  position: relative;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.crop-thumb-clip img {
+  position: absolute;
+  max-width: none;
+  display: block;
+  pointer-events: none;
+  user-select: none;
+}
 .crop-meta { padding: 8px; display: flex; flex-direction: column; gap: 6px; }
 .status-tag-pending { color: #8a6d3b; }
 .status-tag-passed { color: #1f7a4d; }
 .status-tag-failed { color: #a33b3b; }
 .status-tag-corrected { color: #2a5f9e; }
+.metric-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.metric-card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 14px 16px;
+}
+.metric-card-label { font-size: 13px; color: #5b6673; }
+.metric-card-value { font-size: 28px; font-weight: 700; line-height: 1.3; }
+.metric-card-hint { font-size: 12px; color: #7a8593; }
+.metric-counters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px 16px;
+  margin-bottom: 16px;
+}
+.metric-counter { display: flex; flex-direction: column; gap: 2px; }
+.metric-counter-value { font-size: 20px; font-weight: 600; }
+.metric-counter-label { font-size: 12px; color: #5b6673; }
+.metric-counter-hint { font-size: 12px; color: #7a8593; }
+.metric-image-level {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px 16px;
+  margin-bottom: 16px;
+}
+.metric-image-level .metric-counters {
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 0;
+  margin-bottom: 0;
+}
+.metric-classes {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px 16px;
+  max-width: 1100px;
+}
 @media (max-width: 900px) {
   .review-layout, .quick-layout { grid-template-columns: 1fr; height: auto; }
+  /* 窄屏改为上下堆叠后，画布面板需给定高度，否则 height:100% 的画布会被压扁 */
+  .review-layout > .panel:first-child { height: 62vh; min-height: 320px; }
 }

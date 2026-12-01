@@ -1,6 +1,7 @@
-import { useEffect, useState, type Key } from 'react'
+import { useEffect, useMemo, useState, type Key } from 'react'
 import {
   Button,
+  Input,
   Modal,
   Select,
   Space,
@@ -10,8 +11,15 @@ import {
   message,
 } from 'antd'
 import { QuestionCircleOutlined } from '@ant-design/icons'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { api } from '../api/client'
+import {
+  hasListFilters,
+  ListFilters,
+  readListFilters,
+  withListFilters,
+  writeListFilters,
+} from '../listFilters'
 import {
   Project,
   REVIEW_STATUS_LABEL,
@@ -24,19 +32,77 @@ export default function SamplesPage() {
   const { projectId = '' } = useParams()
   const [project, setProject] = useState<Project | null>(null)
   const [items, setItems] = useState<Sample[]>([])
-  const [status, setStatus] = useState<string>('')
+  const [params, setParams] = useSearchParams()
+  // 查询条件进地址栏：从详情/审核页返回或刷新时仍保留
+  const [statuses, setStatuses] = useState<ReviewStatus[]>(
+    () => readListFilters(params).statuses,
+  )
+  const [types, setTypes] = useState<string[]>(
+    () => readListFilters(params).types,
+  )
+  const filters: ListFilters = { statuses, types }
+
+  function applyFilters(next: ListFilters) {
+    setStatuses(next.statuses)
+    setTypes(next.types)
+    setSelectedKeys([])
+    setParams(writeListFilters(params, next), { replace: true })
+  }
   const [loading, setLoading] = useState(false)
   const [selectedKeys, setSelectedKeys] = useState<Key[]>([])
   const [batching, setBatching] = useState(false)
+  const [shareOpen, setShareOpen] = useState(false)
+  const [shareBusy, setShareBusy] = useState(false)
+
+  const basePath = (import.meta.env.BASE_URL || '/').replace(/\/$/, '')
+  const shareLink = project?.share_token
+    ? `${window.location.origin}${basePath}/s/${project.share_token}`
+    : ''
+
+  async function enableShare() {
+    setShareBusy(true)
+    try {
+      const r = await api<{ share_token: string }>(`/projects/${projectId}/share`, {
+        method: 'POST',
+      })
+      setProject((prev) => (prev ? { ...prev, share_token: r.share_token } : prev))
+      message.success('已开启分享，链接可直接发给他人（只读、免登录）')
+    } catch (e) {
+      message.error((e as Error).message)
+    } finally {
+      setShareBusy(false)
+    }
+  }
+
+  async function disableShare() {
+    setShareBusy(true)
+    try {
+      await api(`/projects/${projectId}/share`, { method: 'DELETE' })
+      setProject((prev) => (prev ? { ...prev, share_token: '' } : prev))
+      message.success('已关闭分享，旧链接立即失效')
+    } catch (e) {
+      message.error((e as Error).message)
+    } finally {
+      setShareBusy(false)
+    }
+  }
+
+  async function copyShareLink() {
+    if (!shareLink) return
+    try {
+      await navigator.clipboard.writeText(shareLink)
+      message.success('链接已复制')
+    } catch {
+      message.warning('复制失败，请手动选中复制')
+    }
+  }
 
   async function load() {
     setLoading(true)
     try {
       const [p, s] = await Promise.all([
         api<Project>(`/projects/${projectId}`),
-        api<{ items: Sample[] }>(
-          `/projects/${projectId}/samples${status ? `?review_status=${status}` : ''}`,
-        ),
+        api<{ items: Sample[] }>(`/projects/${projectId}/samples`),
       ])
       setProject(p)
       setItems(s.items || [])
@@ -52,7 +118,29 @@ export default function SamplesPage() {
 
   useEffect(() => {
     load()
-  }, [projectId, status])
+  }, [projectId])
+
+  // 缺陷类型选项：项目类表 ∪ 列表里实际出现的类（筛完不会变少）
+  const typeOptions = useMemo(() => {
+    const set = new Set<string>(project?.labels_all || project?.labels || [])
+    items.forEach((row) => (row.labels || []).forEach((l) => set.add(l)))
+    return Array.from(set)
+      .sort((a, b) => a.localeCompare(b, 'zh'))
+      .map((l) => ({ value: l, label: l }))
+  }, [project, items])
+
+  // 查询条件：状态与缺陷类型均为多选、空选不过滤，两者取「与」
+  const filtered = useMemo(
+    () =>
+      items.filter((row) => {
+        if (statuses.length && !statuses.includes(row.review_status)) return false
+        if (types.length && !(row.labels || []).some((l) => types.includes(l))) {
+          return false
+        }
+        return true
+      }),
+    [items, statuses, types],
+  )
 
   async function batchConfirm() {
     if (!selectedKeys.length) {
@@ -131,9 +219,15 @@ export default function SamplesPage() {
             {project?.name || '样本'}
           </Typography.Title>
           {project && <Tag>{TASK_TYPE_LABEL[project.task_type]}</Tag>}
-          <Link to={`/projects/${projectId}/quick-review`}>
+          <Link
+            to={withListFilters(`/projects/${projectId}/quick-review`, filters)}
+          >
             <Button type="primary">快速审核</Button>
           </Link>
+          <Link to={`/projects/${projectId}/metrics`}>
+            <Button>算法指标</Button>
+          </Link>
+          <Button onClick={() => setShareOpen(true)}>分享</Button>
         </Space>
         <Link
           to={`/projects/${projectId}/help`}
@@ -156,16 +250,34 @@ export default function SamplesPage() {
 
       <Space style={{ marginBottom: 12 }} wrap>
         <Select
+          mode="multiple"
           allowClear
-          placeholder="审核状态"
-          style={{ width: 140 }}
-          value={status || undefined}
-          onChange={(v) => setStatus(v || '')}
+          placeholder="图片状态（可多选）"
+          style={{ minWidth: 180 }}
+          maxTagCount="responsive"
+          value={statuses}
+          onChange={(v) => applyFilters({ statuses: v as ReviewStatus[], types })}
           options={(Object.keys(REVIEW_STATUS_LABEL) as ReviewStatus[]).map((k) => ({
             value: k,
             label: REVIEW_STATUS_LABEL[k],
           }))}
         />
+        <Select
+          mode="multiple"
+          allowClear
+          showSearch
+          placeholder="缺陷类型（可多选，任一命中）"
+          style={{ minWidth: 220 }}
+          maxTagCount="responsive"
+          value={types}
+          onChange={(v) => applyFilters({ statuses, types: v as string[] })}
+          options={typeOptions}
+        />
+        {hasListFilters(filters) && (
+          <Typography.Text type="secondary">
+            筛选后 {filtered.length} / {items.length} 条
+          </Typography.Text>
+        )}
         <Button onClick={load}>刷新</Button>
         <Button
           type="primary"
@@ -188,8 +300,8 @@ export default function SamplesPage() {
       <Table
         rowKey="id"
         loading={loading}
-        dataSource={items}
-        scroll={{ x: 760 }}
+        dataSource={filtered}
+        scroll={{ x: 1020 }}
         rowSelection={{
           selectedRowKeys: selectedKeys,
           onChange: (keys) => setSelectedKeys(keys),
@@ -201,7 +313,10 @@ export default function SamplesPage() {
             width: 96,
             render: (id: string) => (
               <Link
-                to={`/projects/${projectId}/samples/${id}`}
+                to={withListFilters(
+                  `/projects/${projectId}/samples/${id}`,
+                  filters,
+                )}
                 title={id}
                 style={{ whiteSpace: 'nowrap' }}
               >
@@ -218,6 +333,23 @@ export default function SamplesPage() {
             ),
           },
           {
+            title: '缺陷类型',
+            dataIndex: 'labels',
+            width: 180,
+            render: (list: string[] | undefined) =>
+              list && list.length ? (
+                <Space size={4} wrap>
+                  {list.map((l) => (
+                    <Tag key={l} color="blue">
+                      {l}
+                    </Tag>
+                  ))}
+                </Space>
+              ) : (
+                <span style={{ color: '#bfbfbf' }}>—</span>
+              ),
+          },
+          {
             title: '原始目标数',
             dataIndex: 'orig_object_count',
             width: 110,
@@ -232,10 +364,19 @@ export default function SamplesPage() {
             render: (n: number | undefined) => n ?? 0,
           },
           {
-            title: 'external_id',
+            title: '预标注数',
+            dataIndex: 'pre_anno_count',
+            width: 100,
+            align: 'right',
+            render: (n: number | undefined) =>
+              n ? <span style={{ color: '#8c8c8c' }}>{n}</span> : <span style={{ color: '#bfbfbf' }}>—</span>,
+          },
+          {
+            title: '外部ID/文件名',
             dataIndex: 'external_id',
-            width: 160,
+            width: 200,
             ellipsis: true,
+            render: (v: string | null | undefined) => v || '—',
           },
           {
             title: '时间',
@@ -251,8 +392,20 @@ export default function SamplesPage() {
             fixed: 'right',
             render: (_, row) => (
               <Space size={4}>
-                <Link to={`/projects/${projectId}/samples/${row.id}`}>详细</Link>
-                <Link to={`/projects/${projectId}/quick-review?sample=${row.id}`}>
+                <Link
+                  to={withListFilters(
+                    `/projects/${projectId}/samples/${row.id}`,
+                    filters,
+                  )}
+                >
+                  详细
+                </Link>
+                <Link
+                  to={withListFilters(
+                    `/projects/${projectId}/quick-review?sample=${row.id}`,
+                    filters,
+                  )}
+                >
                   快速
                 </Link>
               </Space>
@@ -260,6 +413,42 @@ export default function SamplesPage() {
           },
         ]}
       />
+
+      <Modal
+        open={shareOpen}
+        onCancel={() => setShareOpen(false)}
+        title="分享项目（只读）"
+        footer={null}
+        destroyOnHidden
+      >
+        <Typography.Paragraph type="secondary">
+          拿到链接的人无需登录，即可查看该项目的图片标注、确认状态与统计信息；不能修改任何数据。
+        </Typography.Paragraph>
+        {shareLink ? (
+          <Space direction="vertical" style={{ width: '100%' }} size={12}>
+            <Input.TextArea value={shareLink} readOnly autoSize />
+            <Space wrap>
+              <Button type="primary" onClick={copyShareLink}>
+                复制链接
+              </Button>
+              <Button
+                danger
+                loading={shareBusy}
+                onClick={disableShare}
+              >
+                关闭分享
+              </Button>
+              <Typography.Text type="secondary">
+                关闭后该链接立即失效
+              </Typography.Text>
+            </Space>
+          </Space>
+        ) : (
+          <Button type="primary" loading={shareBusy} onClick={enableShare}>
+            开启分享
+          </Button>
+        )}
+      </Modal>
     </div>
   )
 }

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Button, Form, Input, Modal, Select, Space, Table, Tag, Typography, message } from 'antd'
+import { Button, Form, Input, Modal, Select, Space, Table, Tag, Tooltip, Typography, message } from 'antd'
 import { Link } from 'react-router-dom'
 import { api } from '../api/client'
 import { Project, TASK_TYPE_LABEL, TaskType } from '../types'
@@ -73,7 +73,7 @@ export default function ProjectsPage() {
         loading={loading}
         dataSource={items}
         pagination={false}
-        scroll={{ x: 1100 }}
+        scroll={{ x: 1200 }}
         columns={[
           {
             title: '名称',
@@ -127,14 +127,29 @@ export default function ProjectsPage() {
             align: 'right',
             render: (n?: number) => n ?? 0,
           },
+          {
+            title: '预标注',
+            dataIndex: 'pre_anno_sample_count',
+            width: 96,
+            align: 'right',
+            render: (n: number | undefined, row: Project) => (
+              <Tooltip title={`预标注框共 ${row.pre_anno_count ?? 0} 个`}>
+                <span style={{ color: n ? '#8c8c8c' : '#bfbfbf' }}>
+                  {n ?? 0}
+                  <span style={{ fontSize: 12, marginLeft: 4 }}>/{row.pre_anno_count ?? 0}</span>
+                </span>
+              </Tooltip>
+            ),
+          },
           { title: '创建时间', dataIndex: 'created_at', width: 180 },
           {
             title: '操作',
-            width: 200,
+            width: 260,
             render: (_, row) => (
               <Space>
                 <Link to={`/projects/${row.id}`}>样本</Link>
                 <Link to={`/projects/${row.id}/quick-review`}>快速审核</Link>
+                <Link to={`/projects/${row.id}/metrics`}>算法指标</Link>
               </Space>
             ),
           },

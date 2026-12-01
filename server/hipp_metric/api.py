@@ -7,6 +7,7 @@ import binascii
 import json
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from fastapi import APIRouter, File, Form, Header, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
@@ -16,6 +17,7 @@ from hipp_metric.auth_manager import AuthError
 from hipp_metric.env import ServerSettings
 from hipp_metric.errors import (
     CODE_BAD_IMAGE,
+    CODE_BAD_METRICS,
     CODE_BAD_OBJECTS,
     CODE_BAD_PROJECT,
     CODE_BAD_REVIEW,
@@ -25,8 +27,9 @@ from hipp_metric.errors import (
     CODE_UNAUTHORIZED,
     error_response,
 )
+from hipp_metric.metrics import compute_project_metrics
 from hipp_metric.session import issue_session, parse_session, session_ttl_from_manager
-from hipp_metric.store import TASK_TYPES, MetricStore
+from hipp_metric.store import TASK_TYPES, MetricStore, normalize_pre_annos
 
 _MAX_IMAGE_BYTES = 12 * 1024 * 1024
 
@@ -58,11 +61,16 @@ def bind(settings: ServerSettings, store: MetricStore) -> APIRouter:
         try:
             # 本地会话已够用；manager token 可选校验
             if manager_token and settings.manager_base:
-                auth_manager.ensure_online(
-                    settings.manager_base,
-                    manager_token,
-                    dev_auth=settings.dev_auth,
-                )
+                if str(phone).startswith("ops:"):
+                    auth_manager.ensure_ops_online(
+                        settings.manager_base, manager_token
+                    )
+                else:
+                    auth_manager.ensure_online(
+                        settings.manager_base,
+                        manager_token,
+                        dev_auth=settings.dev_auth,
+                    )
         except AuthError as exc:
             return error_response(CODE_UNAUTHORIZED, str(exc), status=401)
         return {"phone": phone, "manager_token": manager_token}
@@ -122,33 +130,49 @@ def bind(settings: ServerSettings, store: MetricStore) -> APIRouter:
 
     @router.post("/auth/login")
     def password_login(body: dict[str, Any]) -> object:
-        phone = str(body.get("phone") or "").strip()
+        account = str(
+            body.get("account") or body.get("username") or body.get("phone") or ""
+        ).strip()
         password = str(body.get("password") or "")
+        if not account:
+            return error_response(CODE_MANAGER_REJECT, "请填写账号")
+        if not password:
+            return error_response(CODE_MANAGER_REJECT, "请填写密码")
+        # 11 位数字 → 平台用户；否则按运营账号
+        is_phone = len(account) == 11 and account.isdigit()
         if settings.dev_auth and not settings.manager_base:
-            if not phone:
-                return error_response(CODE_MANAGER_REJECT, "请填写手机号")
-            token = issue_session(session_secret(), phone)
+            subject = account if is_phone else f"ops:{account}"
+            token = issue_session(session_secret(), subject)
             return {
                 "token": token,
-                "manager_token": f"dev-{phone}",
-                "phone": phone,
-                "nickname": auth_manager.nickname_of({}, phone),
+                "manager_token": f"dev-{subject}",
+                "phone": subject,
+                "nickname": account if not is_phone else auth_manager.nickname_of({}, subject),
             }
         try:
-            data = auth_manager.login_password(
-                settings.manager_base, phone, password
-            )
+            if is_phone:
+                data = auth_manager.login_password(
+                    settings.manager_base, account, password
+                )
+                subject = str(data.get("phone") or account).strip()
+                nickname = auth_manager.nickname_of(data, subject)
+            else:
+                data = auth_manager.ops_login(
+                    settings.manager_base, account, password
+                )
+                username = str(data.get("username") or account).strip()
+                subject = f"ops:{username}"
+                nickname = username
         except AuthError as exc:
             return error_response(CODE_MANAGER_REJECT, str(exc))
-        phone = str(data.get("phone") or phone).strip()
         manager_token = str(data.get("access_token") or "").strip()
         ttl = session_ttl_from_manager(data)
-        token = issue_session(session_secret(), phone, ttl)
+        token = issue_session(session_secret(), subject, ttl)
         return {
             "token": token,
             "manager_token": manager_token,
-            "phone": phone,
-            "nickname": auth_manager.nickname_of(data, phone),
+            "phone": subject,
+            "nickname": nickname,
         }
 
     @router.post("/auth/sso")
@@ -182,9 +206,14 @@ def bind(settings: ServerSettings, store: MetricStore) -> APIRouter:
         user = require_user(request)
         if isinstance(user, JSONResponse):
             return user
+        phone = str(user["phone"] or "")
+        if phone.startswith("ops:"):
+            nickname = phone[4:] or phone
+        else:
+            nickname = auth_manager.nickname_of({}, phone)
         return {
-            "phone": user["phone"],
-            "nickname": auth_manager.nickname_of({}, user["phone"]),
+            "phone": phone,
+            "nickname": nickname,
             "product": "metric",
         }
 
@@ -235,6 +264,8 @@ def bind(settings: ServerSettings, store: MetricStore) -> APIRouter:
         proj = project_for_owner(project_id, user["phone"])
         if isinstance(proj, JSONResponse):
             return proj
+        # 下拉用类目：项目 labels ∪ 数据中实际出现过的类（预测/审核/预标注）
+        proj["labels_all"] = store.project_labels_merged(project_id)
         return proj
 
     @router.patch("/projects/{project_id}")
@@ -266,6 +297,14 @@ def bind(settings: ServerSettings, store: MetricStore) -> APIRouter:
                 return error_response(CODE_BAD_OBJECTS, "object 项须为对象")
             out.append(item)
         return out
+
+    def _parse_pre_annos(raw: Any) -> object:
+        if raw is None:
+            return []
+        try:
+            return normalize_pre_annos(raw)
+        except ValueError as exc:
+            return error_response(CODE_BAD_OBJECTS, str(exc))
 
     def _extract_push_api_key(request: Request) -> str:
         """推送 api_key：X-Api-Key / X-Ingest-Token / Bearer（非会话格式）。"""
@@ -342,6 +381,9 @@ def bind(settings: ServerSettings, store: MetricStore) -> APIRouter:
         objects = _parse_objects(body.get("objects"))
         if isinstance(objects, JSONResponse):
             return objects
+        pre_annos = _parse_pre_annos(body.get("pre_annos"))
+        if isinstance(pre_annos, JSONResponse):
+            return pre_annos
 
         image_url = str(body.get("image_url") or "").strip()
         image_relpath = ""
@@ -382,8 +424,39 @@ def bind(settings: ServerSettings, store: MetricStore) -> APIRouter:
             image_url=image_url,
             image_relpath=image_relpath,
             objects=objects,
+            pre_annos=pre_annos,
         )
         return sample
+
+    @router.put("/projects/{project_id}/samples/by-external/{external_id}/pre-annos")
+    async def put_pre_annos_by_external(
+        project_id: str, external_id: str, request: Request
+    ) -> object:
+        proj = _resolve_project_for_ingest(project_id, request)
+        if isinstance(proj, JSONResponse):
+            return proj
+        try:
+            body = await request.json()
+        except Exception:
+            return error_response(CODE_BAD_OBJECTS, "请求体须为 JSON")
+        if not isinstance(body, dict):
+            return error_response(CODE_BAD_OBJECTS, "请求体须为对象")
+        pre_annos = _parse_pre_annos(body.get("pre_annos"))
+        if isinstance(pre_annos, JSONResponse):
+            return pre_annos
+        replace = body.get("replace", True)
+        if not isinstance(replace, bool):
+            replace = str(replace).strip().lower() not in ("0", "false", "no")
+        eid = unquote(external_id or "").strip()
+        if not eid:
+            return error_response(CODE_BAD_OBJECTS, "external_id 不能为空")
+        sample = store.get_sample_by_external(project_id, eid)
+        if not sample:
+            return error_response(CODE_NOT_FOUND, "样本不存在", status=404)
+        saved = store.set_sample_pre_annos(
+            sample["id"], pre_annos, replace=bool(replace)
+        )
+        return saved or sample
 
     @router.get("/projects/{project_id}/samples")
     def list_samples(
@@ -441,6 +514,42 @@ def bind(settings: ServerSettings, store: MetricStore) -> APIRouter:
         result = store.delete_samples(project_id, ids)
         return result
 
+    @router.get("/projects/{project_id}/metrics")
+    def project_metrics(
+        project_id: str,
+        request: Request,
+        min_det_conf: float = 0.0,
+        iou_thr: float = 0.5,
+        top_k: int = 5,
+        include_pending: bool = False,
+    ) -> object:
+        user = require_user(request)
+        if isinstance(user, JSONResponse):
+            return user
+        proj = project_for_owner(project_id, user["phone"])
+        if isinstance(proj, JSONResponse):
+            return proj
+        if not 0.0 <= min_det_conf <= 1.0:
+            return error_response(CODE_BAD_METRICS, "min_det_conf 须在 0~1 之间")
+        if not 0.0 < iou_thr <= 1.0:
+            return error_response(CODE_BAD_METRICS, "iou_thr 须在 0~1 之间")
+        if not 1 <= top_k <= 10:
+            return error_response(CODE_BAD_METRICS, "top_k 须在 1~10 之间")
+        samples = store.list_metric_samples(
+            project_id, include_pending=include_pending
+        )
+        stats = store.project_sample_stats([project_id]).get(project_id) or {}
+        return compute_project_metrics(
+            proj,
+            samples,
+            min_det_conf=min_det_conf,
+            iou_thr=iou_thr,
+            top_k=top_k,
+            sample_count=int(stats.get("sample_count") or 0),
+            pending_sample_count=int(stats.get("pending_count") or 0),
+            include_pending=include_pending,
+        )
+
     @router.get("/samples/{sample_id}")
     def get_sample(sample_id: str, request: Request) -> object:
         user = require_user(request)
@@ -497,6 +606,26 @@ def bind(settings: ServerSettings, store: MetricStore) -> APIRouter:
             return error_response(CODE_BAD_REVIEW, str(exc))
         return saved or sample
 
+    @router.post("/samples/{sample_id}/reset")
+    def reset_sample(sample_id: str, request: Request) -> object:
+        user = require_user(request)
+        if isinstance(user, JSONResponse):
+            return user
+        sample = store.get_sample(sample_id)
+        if not sample:
+            return error_response(CODE_NOT_FOUND, "样本不存在", status=404)
+        proj = project_for_owner(sample["project_id"], user["phone"])
+        if isinstance(proj, JSONResponse):
+            return proj
+        saved, from_snapshot, missing = store.reset_review(sample_id)
+        if not saved:
+            return error_response(CODE_NOT_FOUND, "样本不存在", status=404)
+        return {
+            **saved,
+            "reset_from_snapshot": from_snapshot,
+            "snapshot_missing": missing,
+        }
+
     @router.post("/samples/{sample_id}/quick-confirm")
     def quick_confirm(
         sample_id: str, request: Request, body: dict[str, Any]
@@ -515,6 +644,95 @@ def bind(settings: ServerSettings, store: MetricStore) -> APIRouter:
             return error_response(CODE_BAD_REVIEW, "items 须为数组")
         saved = store.quick_confirm(sample_id, items)
         return saved or sample
+
+    # ---------- 分享（只读、免登录） ----------
+
+    def public_project(proj: dict[str, Any]) -> dict[str, Any]:
+        """对外只暴露展示所需字段，不含 owner、api_key、ingest_token。"""
+        return {
+            "name": proj.get("name") or "",
+            "task_type": proj.get("task_type") or "",
+            "labels": proj.get("labels") or [],
+            "created_at": proj.get("created_at") or "",
+        }
+
+    @router.post("/projects/{project_id}/share")
+    def enable_share(project_id: str, request: Request) -> object:
+        user = require_user(request)
+        if isinstance(user, JSONResponse):
+            return user
+        proj = project_for_owner(project_id, user["phone"])
+        if isinstance(proj, JSONResponse):
+            return proj
+        token = store.ensure_share_token(project_id)
+        if not token:
+            return error_response(CODE_NOT_FOUND, "项目不存在", status=404)
+        return {"share_token": token, "share_path": f"/s/{token}"}
+
+    @router.delete("/projects/{project_id}/share")
+    def disable_share(project_id: str, request: Request) -> object:
+        user = require_user(request)
+        if isinstance(user, JSONResponse):
+            return user
+        proj = project_for_owner(project_id, user["phone"])
+        if isinstance(proj, JSONResponse):
+            return proj
+        store.revoke_share_token(project_id)
+        return {"ok": True}
+
+    @router.get("/share/{token}")
+    def shared_project(token: str) -> object:
+        proj = store.get_project_by_share(token)
+        if not proj:
+            return error_response(CODE_NOT_FOUND, "分享链接无效或已关闭", status=404)
+        pid = str(proj["id"])
+        stats = store.project_sample_stats([pid]).get(pid) or {}
+        return {
+            "project": public_project(proj),
+            "stats": stats,
+            "samples": store.list_samples(pid),
+        }
+
+    @router.get("/share/{token}/samples/{sample_id}")
+    def shared_sample(token: str, sample_id: str) -> object:
+        proj = store.get_project_by_share(token)
+        if not proj:
+            return error_response(CODE_NOT_FOUND, "分享链接无效或已关闭", status=404)
+        sample = store.get_sample(sample_id)
+        if not sample or str(sample.get("project_id") or "") != str(proj["id"]):
+            return error_response(CODE_NOT_FOUND, "样本不存在", status=404)
+        return sample
+
+    @router.get("/share/{token}/metrics")
+    def shared_metrics(
+        token: str,
+        min_det_conf: float = 0.0,
+        iou_thr: float = 0.5,
+        top_k: int = 5,
+        include_pending: bool = False,
+    ) -> object:
+        proj = store.get_project_by_share(token)
+        if not proj:
+            return error_response(CODE_NOT_FOUND, "分享链接无效或已关闭", status=404)
+        if not 0.0 <= min_det_conf <= 1.0:
+            return error_response(CODE_BAD_METRICS, "min_det_conf 须在 0~1 之间")
+        if not 0.0 < iou_thr <= 1.0:
+            return error_response(CODE_BAD_METRICS, "iou_thr 须在 0~1 之间")
+        if not 1 <= top_k <= 10:
+            return error_response(CODE_BAD_METRICS, "top_k 须在 1~10 之间")
+        pid = str(proj["id"])
+        samples = store.list_metric_samples(pid, include_pending=include_pending)
+        stats = store.project_sample_stats([pid]).get(pid) or {}
+        return compute_project_metrics(
+            proj,
+            samples,
+            min_det_conf=min_det_conf,
+            iou_thr=iou_thr,
+            top_k=top_k,
+            sample_count=int(stats.get("sample_count") or 0),
+            pending_sample_count=int(stats.get("pending_count") or 0),
+            include_pending=include_pending,
+        )
 
     @router.get("/media/{relpath:path}")
     def media(relpath: str) -> object:
